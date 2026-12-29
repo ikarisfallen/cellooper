@@ -1,5 +1,6 @@
 // Cellooper's screen. All the audio is in engine.js, on the audio thread: this file sends it presses and settings, and
-// draws the state it reports. The input code (USB, Mustang) is Practice Tracker's; Calibrate is the rhythm app's.
+// draws the state it reports. The input (usb.js), the drum loops (samples.js) and the note finder
+// that Calibrate uses (listen.js) are shared with the other bass apps, from cellobass-tools-utils.
 //   ?sim   a pretend bass instead of an input, to try things with nothing plugged in
 (() => {
   'use strict';
@@ -66,16 +67,13 @@
     return starting;
   }
 
-  // Practice Tracker's drum loops, with its choice for 160: the 180 one, played slower. They are not all as long: the number
-  // of beats comes from the tempo in the name. `gain` evens them out.
-  const KITS = { 60: ['ballad-4-4-60bpm', 0.7], 80: ['ballad-4-4-80bpm', 0.75], 100: ['medium-4-4-100bpm', 0.5], 120: ['medium-4-4-120bpm', 0.32], 140: ['medium-4-4-140bpm', 0.8], 160: ['up-4-4-180bpm', 0.28] };
+  // The shared drum loops, and a gain for each that evens them out.
+  const { samples, usb } = window.RP, KITS = { 60: 0.7, 80: 0.75, 100: 0.5, 120: 0.32, 140: 0.8, 160: 0.28 };
   const kits = {};
   function loadKit(tempo) { // resolves when the engine has it
     if (!kits[tempo]) kits[tempo] = (async () => {
-      const [name, gain] = KITS[tempo], r = await fetch('drums/' + name + '.mp3');
-      if (!r.ok) throw new Error('no drum loop');
-      const buf = await ctx.decodeAudioData(await r.arrayBuffer()), l = buf.getChannelData(0).slice(), rr = buf.getChannelData(buf.numberOfChannels - 1).slice();
-      send({ do: 'addDrum', bpm: tempo, l, r: rr, beats: Math.max(4, 4 * Math.round(buf.duration * +name.match(/(\d+)bpm/)[1] / 240)), gain });
+      const buf = await samples.drumLoop(() => ctx, tempo), l = buf.getChannelData(0).slice(), rr = buf.getChannelData(buf.numberOfChannels - 1).slice();
+      send({ do: 'addDrum', bpm: tempo, l, r: rr, beats: samples.loopBeats(buf.duration, tempo), gain: KITS[tempo] });
     })().catch((e) => { delete kits[tempo]; throw e; });
     return kits[tempo];
   }
@@ -103,34 +101,25 @@
     input.src.disconnect(); input = null; level = 0;
   }
 
-  const inputs = async () => (await navigator.mediaDevices.enumerateDevices()).filter((d) => d.kind === 'audioinput' && d.deviceId !== 'default' && d.deviceId !== 'communications');
-
   function connect() { if (!connecting) connecting = connectNow().finally(() => { connecting = null; }); return connecting; }
   async function connectNow() {
     await start();
     if (SIM) { if (!input) { input = { id: 'sim', src: pretend() }; input.src.connect(engine); showInput('Pretend bass', 'on'); } return; }
     try {
-      const md = navigator.mediaDevices;
-      if (!md || !md.getUserMedia) throw new Error('no audio input');
-      let devs = await inputs();
-      if (!devs.some((d) => d.label)) { // names stay hidden until the microphone is allowed
-        (await md.getUserMedia({ audio: true })).getTracks().forEach((t) => t.stop());
-        devs = await inputs();
-      }
-      const isUsb = (d) => /usb|mustang/i.test(d.label), dev = devs.find((d) => d.deviceId === prefs.device) || devs.find(isUsb) || devs[0];
+      const devs = (await usb.inputs()).filter((d) => d.deviceId !== 'default' && d.deviceId !== 'communications'); // (those two are other names for one of the rest)
+      const dev = devs.find((d) => d.deviceId === prefs.device) || devs.find(usb.isUsb) || devs[0];
       listDevices(devs);
       if (!dev) throw new Error('no audio input');
       if (input && input.id === dev.deviceId) return;
       closeInput();
-      // The phone-call processing off: it would eat a bass.
-      const stream = await md.getUserMedia({ audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false, deviceId: { exact: dev.deviceId } } });
+      const stream = await usb.open(dev.deviceId);
       const src = ctx.createMediaStreamSource(stream), track = stream.getAudioTracks()[0];
       src.connect(engine);
       input = { id: dev.deviceId, stream, src, lag: (track.getSettings ? track.getSettings().latency : 0) || 0.02 };
       track.onended = () => { closeInput(); showInput('Unplugged', 'other'); toast('The input was unplugged.'); };
-      const usb = isUsb(dev);
-      showInput(usb ? 'USB' : 'No USB', usb ? 'on' : 'other');
-      if (!usb) toast('No USB input found, so this is using ' + (dev.label || 'the microphone') + '.');
+      const plugged = usb.isUsb(dev);
+      showInput(plugged ? 'USB' : 'No USB', plugged ? 'on' : 'other');
+      if (!plugged) toast('No USB input found, so this is using ' + (dev.label || 'the microphone') + '.');
       sendDelay();
     } catch (e) {
       closeInput();
@@ -172,7 +161,7 @@
   }
 
   function calibrated({ data, beat }) {
-    const rate = ctx.sampleRate, notes = window.detectOnsets(data, rate, 0.5), offs = [];
+    const rate = ctx.sampleRate, notes = window.RP.analysis.detectOnsets(data, rate, 0.5), offs = [];
     for (let k = 4; k < 12; k++) {
       const at = k * beat / rate, near = notes.map((t) => t - at).filter((o) => o > -0.12 && o < 0.4).sort((a, b) => Math.abs(a) - Math.abs(b))[0];
       if (near !== undefined) offs.push(near);

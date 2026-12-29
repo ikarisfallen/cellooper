@@ -31,8 +31,9 @@ The microphone needs localhost or https.
 ## Files
 
 - `engine.js` - the looper, on the audio thread: recording, loops, overdubs, click, drums, octave. Read its header first.
-- `app.js` - the screen, the input, the delay. `onsets.js` - finds notes for Calibrate (from rhythm-practice).
-- `drums/` - the loops, from Practice Tracker.
+- `app.js` - the screen, the input, the delay.
+- `listen.js` (finds the notes for Calibrate), `usb.js` (finds and opens the input), `samples.js` and `drums/` (the drum
+  loops) - shared with the other bass apps: change them in `../cellobass-tools-utils`, then `node sync.js` there.
 - `sw.js` - offline copy. Raise `CACHE` when a file is added or removed.
 
 Deploy: GitHub Pages from the root of `main`; pushing deploys. Everything committed is public.
