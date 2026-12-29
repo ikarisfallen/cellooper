@@ -15,6 +15,8 @@ const FLIP = 1 / (0.015 * sampleRate);         // fade between a loop and its oc
 const GRACE = Math.round(0.15 * sampleRate);   // a press this late still counts for the boundary just passed
 const LEAD = Math.round(0.1 * sampleRate);     // before the first click of a count-in
 const WARM = Math.round(0.12 * sampleRate);     // the octave's filters start on the input this long before the loop
+const EASE = Math.round(0.005 * sampleRate);     // an undone layer goes over this many samples
+const KEEP = 20e6;                             // samples of overdubs kept for undo, all together (160 MB)
 const MIN_LEN = Math.round(0.5 * sampleRate);
 
 /* ---------------- octave up ---------------- */
@@ -114,6 +116,8 @@ class Looper extends AudioWorkletProcessor {
       gain: 0, vol: 1, volNow: 1, oct: false, octNow: 0, rev: false, revNow: 0,
     }));
     this.octaves = [0, 1, 2].map(() => new OctaveUp()); // lent to a recording or an overdub until its last sound is in
+    this.past = [];       // what was recorded, oldest first, for undo: { t, kind: 'loop' } or { t, kind: 'dub', and what it added }
+    this.undone = [];     // overdubs on their way out
     this.dubs = [];       // overdubs: the one going on, and any whose end is still on its way in
     this.octX = new Float32Array(512); this.octY = new Float32Array(512);
     this.base = 0;        // the interval: the length of the first loop. Every other loop is this long, or 2, 3... times
@@ -245,7 +249,12 @@ class Looper extends AudioWorkletProcessor {
     for (const d of this.dubs) if (d.end === null || d.end > from) d.end = Math.max(from, d.from); // (one at a time)
     const oct = this.borrow();
     t.want = false;
-    if (oct) this.dubs.push({ t, from, end: null, origin: t.origin, lat: this.latency, got: 0, oct });
+    if (!oct) return;
+    const past = { t, kind: 'dub', dry: new Float32Array(t.len), wet: new Float32Array(t.len) };
+    this.dubs.push({ t, from, end: null, origin: t.origin, lat: this.latency, got: 0, oct, past });
+    this.past.push(past);
+    let size = this.past.reduce((a, p) => a + (p.dry ? p.dry.length : 0), 0);
+    while (size > KEEP && this.past[0] !== past) { const p = this.past.shift(); if (p.dry) size -= p.dry.length; }
   }
 
   start(i, at) {
@@ -308,9 +317,33 @@ class Looper extends AudioWorkletProcessor {
     if (this.mode === 'alternate' && o.pend && o.pend.kind === 'stop') o.pend = null; // (it was making way for this one)
     if (t.rec) { t.rec.oct.lent = false; if (t.state !== 'playing' && o.state !== 'playing') this.drumming = t.rec.drummed; }
     for (const d of this.dubs) if (d.t === t) d.oct.lent = false;
-    this.dubs = this.dubs.filter((d) => d.t !== t);
+    for (const k of ['dubs', 'past', 'undone']) this[k] = this[k].filter((d) => d.t !== t);
     t.state = 'empty'; t.rec = null; t.pend = null; t.want = false;
     this.tidy();
+  }
+
+  // Undo the last recording: one still going on, else the last overdub (all its rounds), else the last loop.
+  undo() {
+    const t = this.recording, p = this.past[this.past.length - 1];
+    if (t) this.cancel(t);
+    else if (p && p.kind === 'loop') this.cancel(p.t);
+    else if (p) {
+      this.past.pop();
+      for (const d of this.dubs) if (d.past === p) d.oct.lent = false;
+      this.dubs = this.dubs.filter((d) => d.past !== p);
+      this.undone.push({ ...p, at: currentFrame, from: p.t.state === 'playing' ? mod(currentFrame - p.t.origin, p.t.len) : 0, k: 0 });
+    }
+  }
+
+  // Take an undone overdub out again, a piece at a time to never keep the sound waiting: from where the loop is playing
+  // on, so it is gone at once. It eases out, and what that leaves behind goes when the loop has moved on.
+  remove(u, now) {
+    const { t, dry, wet, from } = u, len = t.len, to = Math.min(u.k + 20000, now > u.at + 2 * EASE ? len + EASE : len);
+    for (; u.k < to; u.k++) {
+      const p = (from + u.k) % len, w = u.k < EASE ? (u.k + 1) / (EASE + 1) : u.k < len ? 1 : 1 - (u.k - len + 1) / (EASE + 1);
+      t.buf[p] -= dry[p] * w; t.octBuf[p] -= wet[p] * w;
+    }
+    if (u.k === len + EASE) this.undone = this.undone.filter((x) => x !== u);
   }
 
   clear({ i }) { this.cancel(this.tracks[i]); }
@@ -370,15 +403,15 @@ class Looper extends AudioWorkletProcessor {
 
   // The same for an overdub: added to what is there, faded in and out.
   add(d, end) {
-    const { ring, octX, octY } = this, { t, from, origin } = d, zero = from + d.lat, k0 = d.got, n = Math.min(end - zero - k0, 512);
+    const { ring, octX, octY } = this, { t, from, origin } = d, { dry, wet } = d.past, zero = from + d.lat, k0 = d.got, n = Math.min(end - zero - k0, 512);
     if (n <= 0) return;
     for (let i = 0; i < n; i++) {
       const k = k0 + i, w = Math.min(1, (k + 1) * RAMP, d.end === null ? 1 : Math.max(0, 1 - (from + k - d.end) * RAMP)), v = ring[mod(zero + k, ring.length)] * w;
       octX[i] = v;
-      if (v) t.buf[mod(from + k - origin, t.len)] += v;
+      if (v) { const p = mod(from + k - origin, t.len); t.buf[p] += v; dry[p] += v; }
     }
     d.oct.run(octX, octY, n);
-    for (let i = 0; i < n; i++) t.octBuf[mod(from + k0 + i - OCT_DELAY - origin, t.len)] += octY[i];
+    for (let i = 0; i < n; i++) { const p = mod(from + k0 + i - OCT_DELAY - origin, t.len); t.octBuf[p] += octY[i]; wet[p] += octY[i]; }
     d.got += n;
     if (d.end !== null && d.got >= d.end - from + 2 * OCT_DELAY + 1 / RAMP) { d.oct.lent = false; this.dubs = this.dubs.filter((x) => x !== d); }
   }
@@ -396,6 +429,7 @@ class Looper extends AudioWorkletProcessor {
         if (r.len && f >= r.start + r.len) {
           t.state = 'playing'; t.len = r.len; t.origin = r.start; this.dirty = true;
           if (!this.base) { this.base = r.len; this.origin = this.gridOrigin = r.start; }
+          this.past.push({ t, kind: 'loop' });
           if (t.want) this.layer(t, r.start + r.len);
         }
       }
@@ -449,6 +483,7 @@ class Looper extends AudioWorkletProcessor {
     }
     for (const t of this.tracks) if (t.rec) this.take(t, f0 + n);
     for (const d of this.dubs) this.add(d, f0 + n);
+    for (const u of this.undone) this.remove(u, f0);
 
     const c = this.cal, L = out[0], R = out[1] || out[0];
     let beat = c ? null : this.grid.on ? this.nextBeat(f0) : null;
@@ -493,9 +528,11 @@ class Looper extends AudioWorkletProcessor {
   }
 
   state() {
-    const { base, origin, gridOrigin, mode, grid } = this;
+    const { base, origin, gridOrigin, mode, grid } = this, rec = this.recording, last = this.past[this.past.length - 1];
     return {
-      type: 'state', base, origin, gridOrigin, mode, grid, calibrating: !!this.cal, drumming: !!this.drum && this.drumming,
+      type: 'state',
+      undo: rec ? { i: this.tracks.indexOf(rec), kind: 'recording' } : last ? { i: this.tracks.indexOf(last.t), kind: last.kind } : null, // what undo would undo
+      base, origin, gridOrigin, mode, grid, calibrating: !!this.cal, drumming: !!this.drum && this.drumming,
       tracks: this.tracks.map((t) => ({
         state: t.state, dub: !!this.dub(t) || t.want, len: t.len, origin: t.origin, pend: t.pend && { ...t.pend },
         rec: t.rec && { start: t.rec.start, len: t.rec.len },

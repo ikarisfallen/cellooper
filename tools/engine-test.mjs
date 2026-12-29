@@ -201,6 +201,37 @@ test('overdub: straight from recording, from stopped, and ended by a switch or a
   r.send({ do: 'clear', i: 1 }); r.sec(0.2); assert.ok(r.l.octaves.every((x) => !x.lent)); assert.equal(r.t[1].state, 'empty');
 });
 
+/* ---- undo ---- */
+test('undo: overdubs come off one by one, at once and completely, while the loop plays on; then the loop', () => {
+  const r = new Rig(), len = firstLoop(r), t = r.t[0], o = t.origin, at = (k, p) => o + k * len + p, kind = () => r.l.state().undo?.kind;
+  r.to(at(2, 0)); const dry = t.buf.slice(0, len), wet = t.octBuf.slice(0, len);
+  const off = (a, b) => { let m = 0; for (let i = 0; i < len; i++) m = Math.max(m, Math.abs(a[i] - b[i])); return m; };
+  const layer = (k, p, v) => { r.to(at(k, 1000)); r.send({ do: 'overdub', i: 0, at: r.now - OUT }); r.play(at(k, p), v); r.to(at(k + 1, 0)); r.press(0); r.to(at(k + 1, 20000)); };
+  layer(2, 50000, 0.3); const dry1 = t.buf.slice(0, len), wet1 = t.octBuf.slice(0, len); layer(4, 70000, 0.25); assert.ok(off(t.buf, dry1) > 0.2);
+  r.to(at(6, 60000)); r.send({ do: 'undo' }); r.to(at(8, 0));
+  assert.deepEqual(r.hits(at(6, 60000), at(8, 0)), [at(7, 9600), at(7, 50000)]); // (gone from the very next beat)
+  assert.ok(off(t.buf, dry1) < 1e-5 && off(t.octBuf, wet1) < 1e-5); assert.equal(kind(), 'dub'); assert.equal(t.state, 'playing');
+  r.send({ do: 'undo' }); r.to(at(9, 0)); assert.ok(off(t.buf, dry) < 1e-5 && off(t.octBuf, wet) < 1e-5); assert.equal(t.origin, o); assert.equal(kind(), 'loop');
+  layer(9, 30000, 0.3); r.to(at(12, 0)); assert.deepEqual(r.hits(at(11, 0), at(12, 0)), [at(11, 9600), at(11, 30000)]); // done over
+  r.send({ do: 'undo' }); r.sec(0.1); r.send({ do: 'undo' }); r.sec(0.1); assert.equal(t.state, 'empty'); assert.equal(r.l.base, 0); assert.equal(kind(), undefined); r.send({ do: 'undo' });
+});
+test('undo: in the middle of an overdub, of a recording, and only what is still there', () => {
+  const r = new Rig(), len = firstLoop(r), t = r.t[0], o = t.origin, kind = () => r.l.state().undo; r.to(o + 2 * len); const dry = t.buf.slice(0, len);
+  r.send({ do: 'overdub', i: 0, at: r.now - OUT }); r.play(r.now + 3000, 0.3); r.sec(0.4); r.send({ do: 'undo' }); r.play(r.now + 5000, 0.3); r.to(o + 5 * len);
+  assert.ok(t.buf.subarray(0, len).every((v, i) => Math.abs(v - dry[i]) < 1e-5)); assert.equal(r.l.dubs.length, 0); assert.ok(r.l.octaves.every((x) => !x.lent));
+  r.press(1); r.sec(0.1); assert.deepEqual(kind(), { i: 1, kind: 'recording' }); r.send({ do: 'undo' }); assert.deepEqual(r.t.map((x) => x.state), ['playing', 'empty']); assert.equal(r.l.base, len);
+  r.press(1); const s = r.t[1].rec.start; r.to(s + len); r.press(1); r.to(s + 1.5 * len); r.send({ do: 'overdub', i: 0, at: r.now }); r.sec(0.3); r.press(0); r.sec(0.3);
+  assert.deepEqual(kind(), { i: 0, kind: 'dub' }); r.send({ do: 'clear', i: 0 }); assert.deepEqual(kind(), { i: 1, kind: 'loop' });
+});
+test('undo: a layer under a sounding note goes without a click', () => {
+  const r = new Rig(); firstLoop(r); const send = r.l.process.bind(r.l); let on = true;
+  r.l.process = (inp, out) => { if (on) for (let i = 0; i < 128; i++) inp[0][0][i] = 0.4 * Math.sin(2 * Math.PI * 55 * (currentFrame + i) / SR); return send(inp, out); };
+  const o = r.t[0].origin, len = r.t[0].len; r.to(o + 2 * len); r.send({ do: 'overdub', i: 0, at: r.now - OUT }); r.to(o + 3 * len); r.press(0); on = false; r.to(o + 4 * len + 40000);
+  r.send({ do: 'undo' }); const f0 = r.now; r.sec(1); let p = r.out[(f0 >> 7) - 1][127], max = 0, late = 0;
+  for (let f = f0; f < r.now; f++) { const v = r.out[f >> 7][f & 127]; if (f < o + 5 * len) { max = Math.max(max, Math.abs(v - p)); if (f > f0 + 300) late = Math.max(late, Math.abs(v)); } p = v; }
+  assert.ok(max < 0.01, 'step ' + max); assert.ok(late < 1e-5, 'left ' + late);
+});
+
 /* ---- octave up ---- */
 const octave = (x) => { const o = new OctaveUp(), y = new Float32Array(x.length); for (let i = 0; i < x.length; i += 512) { const n = Math.min(512, x.length - i), b = new Float32Array(n); o.run(x.subarray(i, i + n), b, n); y.set(b, i); } return y; };
 const amp = (y, f, a = SR, b = 2 * SR) => { let c = 0, s = 0; for (let i = a; i < b; i++) { c += y[i] * Math.cos(2 * Math.PI * f * i / SR); s += y[i] * Math.sin(2 * Math.PI * f * i / SR); } return 2 * Math.hypot(c, s) / (b - a); };

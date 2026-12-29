@@ -224,6 +224,17 @@
     return t;
   });
 
+  // Undo goes back through everything recorded, the last first. A whole loop takes a second tap, as Clear does.
+  let undoSure = 0;
+  function undo() {
+    if (!S.undo) return;
+    const ask = S.undo.kind === 'loop' && !undoSure;
+    clearTimeout(undoSure);
+    undoSure = ask ? setTimeout(() => { undoSure = 0; controls(); }, 2500) : 0;
+    if (!ask) send({ do: 'undo' });
+    controls();
+  }
+
   const press01 = (el, on) => el.setAttribute('aria-pressed', on ? 'true' : 'false');
   const text = (el, s) => { if (el.textContent !== s) el.textContent = s; };
 
@@ -240,6 +251,10 @@
     for (const b of $('hear').children) { press01(b, b.dataset.v === (drums() ? prefs.hear : prefs.click)); b.hidden = drums() && b.dataset.v === 'silent'; }
     for (const b of $('mode').children) { press01(b, b.dataset.v === prefs.mode); b.disabled = busy(); }
     text($('all'), going() ? 'Stop' : 'Play');
+    if (undoSure && (!S.undo || S.undo.kind !== 'loop')) { clearTimeout(undoSure); undoSure = 0; }
+    $('undo').disabled = !S.undo; $('undo').classList.toggle('sure', !!undoSure);
+    text($('undo').firstElementChild, undoSure ? 'Sure?' : 'Undo');
+    text($('undo').lastElementChild, S.undo ? 'track ' + (S.undo.i + 1) + { recording: ' take', dub: ' overdub', loop: ' loop' }[S.undo.kind] : '');
     $('all').disabled = S.tracks.some((t) => t.state === 'recording') || (!going() && !drums() && !S.tracks.some((t) => t.state === 'stopped'));
     T.forEach((t, i) => {
       const s = S.tracks[i].state, cancel = s === 'armed' || s === 'recording';
@@ -341,6 +356,7 @@
   for (const b of $('hear').children) b.onclick = () => { const k = drums() ? 'hear' : 'click'; prefs[k] = b.dataset.v; save(); send({ do: 'set', [k]: prefs[k] }); controls(); };
   for (const b of $('mode').children) b.onclick = () => { prefs.mode = b.dataset.v; save(); send({ do: 'set', mode: prefs.mode }); controls(); };
   $('all').onclick = all;
+  $('undo').onclick = undo;
   $('input').onclick = () => { connect(); };
 
   $('gear').onclick = () => { $('cal-text').textContent = ''; showDelay(); $('settings').showModal(); };
@@ -361,11 +377,12 @@
     send({ do: 'calibrate' });
   };
 
-  // Keys, for a laptop or a Bluetooth page-turning pedal: 1 and 2 (or back and forward) are the tracks, space is Play/Stop.
+  // Keys, for a laptop or a Bluetooth page-turning pedal: 1 and 2 (or back and forward) are the tracks, space is Play/Stop, U is Undo.
   const KEYS = { 1: 0, 2: 1, PageUp: 0, PageDown: 1, ArrowLeft: 0, ArrowRight: 1 };
   window.addEventListener('keydown', (e) => {
     if ($('settings').open || e.repeat || e.ctrlKey || e.metaKey || e.altKey) return;
     if (e.key in KEYS) { e.preventDefault(); press(KEYS[e.key], e.timeStamp); }
+    else if (e.key === 'u' || e.key === 'U') undo();
     else if (e.key === ' ') { e.preventDefault(); if (!$('all').disabled) all(); }
   });
   window.addEventListener('keyup', (e) => { if (e.key === ' ' && !$('settings').open) e.preventDefault(); }); // (or it would also press the button last touched)
