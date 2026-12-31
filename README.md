@@ -17,7 +17,11 @@ A two-track looper for a bass through a Fender Mustang (USB) into a phone. A sta
   while there are loops, but metronome and drums can be swapped at the same tempo.
 - **Blend** plays both, each switched on and off. **Alternate** plays one at a time: starting the other waits until this
   one gets to its end.
-- **Overdub**, **Octave up**, **Reverb** and **Clear** sit left of each circle. The effects can be switched while a loop plays.
+- **Overdub**, **Octave up**, **Reverb**, **Sound** and **Clear** sit left of each circle. The effects can be switched while a loop plays.
+- **Sound** turns a track into a **Pad** or a **Synth** (chords too), and has six effects, each with a knob: filter,
+  auto-wah, drive, chorus, tremolo (twice a beat) and echo (three quarters of a beat). They all combine, also with
+  Octave up and Reverb. The pad or synth takes a moment to make; until it is ready the loop plays as it was. The
+  recording itself never changes, so Natural always brings it back.
 - **Settings > Calibrate** measures the phone's delay. Do it once per input and output.
 - Keys: 1 / 2 (or a page-turning pedal's back / forward) are the tracks, space is Play/Stop, U is Undo.
 
@@ -27,12 +31,14 @@ Loops live in memory: closing the app loses them. Longest loop: 2 minutes.
 
     python -m http.server 4186          # http://localhost:4186/   add ?sim for a pretend bass
     node tools/engine-test.mjs [name]   # the engine, sample by sample
+    node tools/sounds-test.mjs [pad]    # the pad and the synth
 
 The microphone needs localhost or https.
 
 ## Files
 
-- `engine.js` - the looper, on the audio thread: recording, loops, overdubs, click, drums, octave. Read its header first.
+- `engine.js` - the looper, on the audio thread: recording, loops, overdubs, click, drums, octave, live effects. Read its header first.
+- `sounds.js` - turns a whole loop into a pad or a synth, in a worker.
 - `app.js` - the screen, the input, the delay.
 - `listen.js` (finds the notes for Calibrate), `usb.js` (finds and opens the input), `samples.js` and `drums/` (the drum
   loops) - shared with the other bass apps: change them in `../cellobass-tools-utils`, then `node sync.js` there.

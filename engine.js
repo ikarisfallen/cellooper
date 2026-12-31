@@ -1,4 +1,4 @@
-// The looper itself: records, loops, clicks. It runs on the audio thread (an AudioWorklet), so everything is counted
+// The looper itself: records, loops, clicks, and the live effects. It runs on the audio thread (an AudioWorklet), so everything is counted
 // in samples ("frames") of one clock and nothing can drift. app.js only sends it button presses and draws its state.
 //
 // Two clocks to keep apart:
@@ -88,6 +88,95 @@ class OctaveUp {
   }
 }
 
+/* ---------------- effects ---------------- */
+
+// Light enough to run live, both tracks at once. In the order they are applied; each has one knob, `amt`, 0 to 1.
+//   drive: overdrive, then a little less treble      wah: a filter that opens the harder a note is played
+//   filter: low-pass, 120 Hz to 6 kHz                chorus: a second, wavering copy on each side
+//   tremolo: the level pulsing twice a beat          echo: repeats, three quarters of a beat apart
+const EFFECTS = ['drive', 'wah', 'filter', 'chorus', 'tremolo', 'echo'];
+
+// A state-variable filter (A. Simper's), for two channels. After run(), lp and bp are its low-pass and band-pass outputs.
+class Filter {
+  constructor() { this.s = new Float64Array(4); this.tune(1000, 1); }
+  reset() { this.s.fill(0); }
+  tune(f, k) { const g = Math.tan(Math.PI * Math.min(f, 0.4 * sampleRate) / sampleRate); this.k = k; this.a1 = 1 / (1 + g * (g + k)); this.a2 = g * this.a1; this.a3 = g * this.a2; }
+  run(v0, c) {
+    const { s, a1, a2, a3 } = this, v3 = v0 - s[c + 2], v1 = a1 * s[c] + a2 * v3, v2 = s[c + 2] + a2 * s[c] + a3 * v3;
+    s[c] = 2 * v1 - s[c]; s[c + 2] = 2 * v2 - s[c + 2];
+    this.bp = v1; this.lp = v2;
+  }
+}
+
+class Effects {
+  constructor() {
+    this.set = Object.fromEntries(EFFECTS.map((k) => [k, { on: false, amt: 0.5 }])); // what is asked for
+    this.mix = Object.fromEntries(EFFECTS.map((k) => [k, 0]));                       // how far each is faded in
+    this.amt = Object.fromEntries(EFFECTS.map((k) => [k, 0.5]));                     // the knobs, following smoothly
+    this.low = new Filter(); this.wah = new Filter();
+    this.tone = new Float64Array(2);
+    this.wave = [0, 1].map(() => new Float32Array(2048)); this.at = 0; this.turn = 0;
+    this.echo = [0, 1].map(() => new Float32Array(2 * sampleRate)); this.echoAt = 0;
+    this.env = 0; this.top = 0.02; this.silent = Infinity;
+  }
+  reset() { this.low.reset(); this.wah.reset(); this.tone.fill(0); for (const b of [...this.wave, ...this.echo]) b.fill(0); this.env = 0; this.top = 0.02; }
+
+  // l, r: n samples, changed in place. beat: its length in samples; pos: where in the beats the first sample is.
+  run(l, r, n, beat, pos) {
+    const { set, mix, amt, low, wah, tone } = this, io = [l, r];
+    let any = false, loud = false;
+    for (const k of EFFECTS) if (set[k].on || mix[k] > 0) any = true;
+    for (let i = 0; i < n && !loud; i++) loud = Math.abs(l[i]) > 1e-6 || Math.abs(r[i]) > 1e-6;
+    if (loud) this.silent = 0; else if (this.silent < Infinity && (this.silent += n) > 12 * sampleRate) { this.reset(); this.silent = Infinity; } // (the echoes have died away)
+    if (!any && this.silent > 12 * sampleRate) return;
+    const from = {};
+    for (const k of EFFECTS) { from[k] = mix[k]; mix[k] = set[k].on ? Math.min(1, mix[k] + n * FLIP) : Math.max(0, mix[k] - n * FLIP); amt[k] += (set[k].amt - amt[k]) * 0.05; }
+    if (this.silent === Infinity) return;
+    const fade = (k, i) => from[k] + (mix[k] - from[k]) * (i + 1) / n, off = (k) => !from[k] && !mix[k];
+
+    if (!off('drive')) {
+      const g = 1.5 * Math.pow(25, amt.drive), even = 0.35 / Math.tanh(0.35 * g), soft = 1 - Math.exp(-2 * Math.PI * 3500 / sampleRate);
+      for (let c = 0; c < 2; c++) for (let i = 0, x = io[c]; i < n; i++) { const m = fade('drive', i); tone[c] += (even * Math.tanh(g * x[i]) - tone[c]) * soft; x[i] += (tone[c] - x[i]) * m; }
+    }
+    if (!off('wah')) {
+      const up = 1 - Math.exp(-1 / (0.004 * sampleRate)), down = 1 - Math.exp(-1 / (0.14 * sampleRate)), sag = Math.exp(-1 / (10 * sampleRate)), octaves = 1.5 + 3 * amt.wah;
+      for (let i = 0; i < n; i++) {
+        const a = Math.max(Math.abs(l[i]), Math.abs(r[i])), m = fade('wah', i);
+        this.env += (a - this.env) * (a > this.env ? up : down);
+        this.top = Math.max(this.env, 0.02, this.top * sag);
+        if ((i & 15) === 0) wah.tune(180 * Math.pow(2, octaves * this.env / this.top), 0.28);
+        for (let c = 0; c < 2; c++) { const x = io[c]; wah.run(x[i], c); x[i] += (1.2 * wah.bp + 0.7 * wah.lp - x[i]) * m; }
+      }
+    } else { this.env = 0; }
+    if (!off('filter')) {
+      low.tune(120 * Math.pow(2, 5.7 * amt.filter), 0.9);
+      for (let i = 0; i < n; i++) { const m = fade('filter', i); for (let c = 0; c < 2; c++) { const x = io[c]; low.run(x[i], c); x[i] += (low.lp - x[i]) * m; } }
+    }
+    { // always kept filled while something sounds, so that it can come in at any time
+      const on = !off('chorus'), step = 2 * Math.PI * 0.8 / sampleRate, mid = 0.010 * sampleRate, deep = (0.0008 + 0.004 * amt.chorus) * sampleRate;
+      for (let i = 0; i < n; i++) {
+        this.at = (this.at + 1) & 2047; this.turn += step;
+        const s = on ? Math.sin(this.turn) * deep : 0, m = on ? fade('chorus', i) : 0;
+        for (let c = 0; c < 2; c++) {
+          const x = io[c], b = this.wave[c];
+          b[this.at] = x[i];
+          if (on) { const q = this.at + 2048 - mid + (c ? s : -s), j = Math.floor(q), w = q - j; x[i] += (0.75 * x[i] + 0.65 * (b[j & 2047] * (1 - w) + b[(j + 1) & 2047] * w) - x[i]) * m; }
+        }
+      }
+      if (this.turn > 1e3) this.turn %= 2 * Math.PI;
+    }
+    if (!off('tremolo')) for (let i = 0; i < n; i++) { const g = 1 - fade('tremolo', i) * amt.tremolo * (0.5 - 0.5 * Math.cos(4 * Math.PI * (pos + i / beat))); l[i] *= g; r[i] *= g; }
+    { // turned off, it takes in nothing new and the repeats die away
+      const size = this.echo[0].length, back = Math.min(size - 1, Math.round(0.75 * beat)), feed = 0.25 + 0.35 * amt.echo, loudness = 0.25 + 0.6 * amt.echo;
+      for (let i = 0; i < n; i++) {
+        const m = fade('echo', i), p = this.echoAt, q = p >= back ? p - back : p - back + size;
+        for (let c = 0; c < 2; c++) { const x = io[c], b = this.echo[c], e = b[q]; b[p] = x[i] * m + e * feed; x[i] += e * loudness; }
+        this.echoAt = p + 1 === size ? 0 : p + 1;
+      }
+    }
+  }
+}
+
 /* ---------------- the looper ---------------- */
 
 const mod = (a, n) => ((a % n) + n) % n;
@@ -114,7 +203,13 @@ class Looper extends AudioWorkletProcessor {
       buf: new Float32Array(max), octBuf: new Float32Array(max),
       want: false, // overdub as soon as it plays
       gain: 0, vol: 1, volNow: 1, oct: false, octNow: 0, rev: false, revNow: 0,
+      // sound: natural, or what sounds.js makes of the loop: pad or synth. alt: the last one made { l, r, sound, key };
+      // old: the one before, fading out (swap); job: one being made; edits: counts the changes to the loop.
+      sound: 'natural', alt: null, altNow: 0, old: null, swap: 0, job: null, edits: 0, again: 0, took: 0,
+      fx: new Effects(), l: new Float32Array(1024), r: new Float32Array(1024),
     }));
+    this.jobs = 0;
+    this.mixL = new Float32Array(1024); this.mixR = new Float32Array(1024);
     this.octaves = [0, 1, 2].map(() => new OctaveUp()); // lent to a recording or an overdub until its last sound is in
     this.past = [];       // what was recorded, oldest first, for undo: { t, kind: 'loop' } or { t, kind: 'dub', and what it added }
     this.undone = [];     // overdubs on their way out
@@ -198,7 +293,11 @@ class Looper extends AudioWorkletProcessor {
         if (!same) { this.gridOrigin = currentFrame + LEAD; this.drumShift = 0; }
       }
     }
-    if (m.track !== undefined) for (const k of ['oct', 'rev', 'vol']) if (m[k] !== undefined) this.tracks[m.track][k] = m[k];
+    if (m.track !== undefined) {
+      const t = this.tracks[m.track];
+      for (const k of ['oct', 'rev', 'vol', 'sound']) if (m[k] !== undefined) t[k] = m[k];
+      if (m.fx) for (const k of EFFECTS) if (m.fx[k]) t.fx.set[k] = m.fx[k];
+    }
     if (m.mode && m.mode !== this.mode && !this.recording) {
       const [a, b] = this.tracks;
       this.mode = m.mode;
@@ -296,7 +395,7 @@ class Looper extends AudioWorkletProcessor {
     this.last = i;
     this.drumming = true;
     for (const d of this.dubs) if (d.end === null) d.end = Math.max(start, d.from + d.got);
-    t.state = 'armed'; t.pend = null; t.gain = 0; t.want = o.want = false;
+    t.state = 'armed'; t.pend = null; t.gain = 0; t.alt = t.old = null; t.altNow = 0; t.want = o.want = false;
     t.rec = {
       start, oct, drummed, len: 0, lat: this.latency,
       limit: unit ? Math.round(Math.max(1, Math.floor(max / unit)) * unit) : max,
@@ -318,7 +417,7 @@ class Looper extends AudioWorkletProcessor {
     if (t.rec) { t.rec.oct.lent = false; if (t.state !== 'playing' && o.state !== 'playing') this.drumming = t.rec.drummed; }
     for (const d of this.dubs) if (d.t === t) d.oct.lent = false;
     for (const k of ['dubs', 'past', 'undone']) this[k] = this[k].filter((d) => d.t !== t);
-    t.state = 'empty'; t.rec = null; t.pend = null; t.want = false;
+    t.state = 'empty'; t.rec = null; t.pend = null; t.want = false; t.job = null; t.edits++;
     this.tidy();
   }
 
@@ -343,7 +442,7 @@ class Looper extends AudioWorkletProcessor {
       const p = (from + u.k) % len, w = u.k < EASE ? (u.k + 1) / (EASE + 1) : u.k < len ? 1 : 1 - (u.k - len + 1) / (EASE + 1);
       t.buf[p] -= dry[p] * w; t.octBuf[p] -= wet[p] * w;
     }
-    if (u.k === len + EASE) this.undone = this.undone.filter((x) => x !== u);
+    if (u.k === len + EASE) { this.undone = this.undone.filter((x) => x !== u); t.edits++; }
   }
 
   clear({ i }) { this.cancel(this.tracks[i]); }
@@ -397,7 +496,7 @@ class Looper extends AudioWorkletProcessor {
         t.octBuf[p] = t.octBuf[p] * (1 - w) + r.octPre[i] * w;
       }
       r.oct.lent = false;
-      t.rec = null;
+      t.rec = null; t.edits++;
     }
   }
 
@@ -413,7 +512,37 @@ class Looper extends AudioWorkletProcessor {
     d.oct.run(octX, octY, n);
     for (let i = 0; i < n; i++) { const p = mod(from + k0 + i - OCT_DELAY - origin, t.len); t.octBuf[p] += octY[i]; wet[p] += octY[i]; }
     d.got += n;
-    if (d.end !== null && d.got >= d.end - from + 2 * OCT_DELAY + 1 / RAMP) { d.oct.lent = false; this.dubs = this.dubs.filter((x) => x !== d); }
+    if (d.end !== null && d.got >= d.end - from + 2 * OCT_DELAY + 1 / RAMP) { d.oct.lent = false; this.dubs = this.dubs.filter((x) => x !== d); t.edits++; }
+  }
+
+  // Keep a track's pad or synth up to date: when the loop or the choice has changed, hand a copy of the loop to sounds.js
+  // (through app.js). Copied a piece at a time, like everything long here. Until the new one is back, the last one plays,
+  // or the loop as it is. During an overdub a new one is made every second or so: a layer has changed when it comes round.
+  remake(t, now) {
+    if (t.sound === 'natural' || t.rec || (t.state !== 'playing' && t.state !== 'stopped')) { t.job = null; return; }
+    if (now >= t.again && this.dubs.some((d) => d.t === t)) { t.edits++; t.again = now + Math.max(sampleRate, 3 * t.took); }
+    const src = t.oct ? t.octBuf : t.buf, key = t.sound + t.oct + t.edits;
+    if (t.job && (t.job.sound !== t.sound || t.job.src !== src)) t.job = null; // (no longer wanted)
+    if (!t.job && (!t.alt || t.alt.key !== key)) { t.job = { id: ++this.jobs, key, src, sound: t.sound, at: now, data: new Float32Array(t.len), k: 0 }; this.dirty = true; }
+    const j = t.job;
+    if (!j || !j.data) return;
+    const to = Math.min(t.len, j.k + 20000);
+    j.data.set(src.subarray(j.k, to), j.k); j.k = to;
+    if (to === t.len) { this.port.postMessage({ type: 'make', i: this.tracks.indexOf(t), id: j.id, sound: j.sound, rate: sampleRate, data: j.data }, [j.data.buffer]); j.data = null; }
+  }
+  made({ i, id, l, r }) {
+    const t = this.tracks[i], j = t.job;
+    if (!j || j.id !== id) return;
+    if (t.altNow > 0) { t.old = t.alt; t.swap = 1; }
+    t.alt = { l, r, sound: j.sound, key: j.key }; t.job = null; t.took = currentFrame - j.at;
+  }
+
+  // The beat the effects go by: the metronome's, or a loop recorded without one is taken to have beats of 0.35 to 0.7 s.
+  get pulse() {
+    if (this.grid.on) return this.spb;
+    let b = this.base || sampleRate / 2;
+    while (b > 0.7 * sampleRate) b /= 2;
+    return b;
   }
 
   // Whatever is due at frame f.
@@ -484,25 +613,31 @@ class Looper extends AudioWorkletProcessor {
     for (const t of this.tracks) if (t.rec) this.take(t, f0 + n);
     for (const d of this.dubs) this.add(d, f0 + n);
     for (const u of this.undone) this.remove(u, f0);
+    for (const t of this.tracks) this.remake(t, f0);
 
-    const c = this.cal, L = out[0], R = out[1] || out[0];
+    const c = this.cal, L = this.mixL, R = this.mixR;
     let beat = c ? null : this.grid.on ? this.nextBeat(f0) : null;
     for (let i = 0; i < n; i++) {
       const f = f0 + i;
       this.events(f);
-      let dry = 0, send = 0, playing = false;
+      let dry = 0, playing = false;
       for (const t of this.tracks) {
         const on = t.state === 'playing' ? 1 : 0;
         if (on) playing = true;
         t.gain = on ? Math.min(1, t.gain + RAMP) : Math.max(0, t.gain - RAMP);
         t.octNow = t.oct ? Math.min(1, t.octNow + FLIP) : Math.max(0, t.octNow - FLIP);
-        t.revNow = t.rev ? Math.min(1, t.revNow + FLIP) : Math.max(0, t.revNow - FLIP);
-        t.volNow += (t.vol - t.volNow) * 0.002;
+        t.altNow = t.sound !== 'natural' && t.alt && (t.altNow > 0 || t.alt.sound === t.sound) ? Math.min(1, t.altNow + FLIP) : Math.max(0, t.altNow - FLIP);
+        if (t.swap && (t.swap = Math.max(0, t.swap - FLIP)) === 0) t.old = null;
+        let l = 0, r = 0;
         if (t.gain && t.len) {
-          const p = mod(f - t.origin, t.len);
-          const v = (t.buf[p] * (1 - t.octNow) + t.octBuf[p] * t.octNow) * t.gain * t.volNow;
-          dry += v; send += v * t.revNow;
+          const p = mod(f - t.origin, t.len), a = t.alt, o = t.old, w = t.altNow;
+          l = r = w < 1 ? (t.buf[p] * (1 - t.octNow) + t.octBuf[p] * t.octNow) * (1 - w) : 0;
+          if (w > 0 && a) {
+            l += (o ? a.l[p] + (o.l[p] - a.l[p]) * t.swap : a.l[p]) * w;
+            r += (o ? a.r[p] + (o.r[p] - a.r[p]) * t.swap : a.r[p]) * w;
+          }
         }
+        t.l[i] = l * t.gain; t.r[i] = r * t.gain;
       }
       if (c) {
         const k = (f - c.start) / c.beat;
@@ -517,9 +652,21 @@ class Looper extends AudioWorkletProcessor {
         if (this.voice.i >= this.voice.s.length) this.voice = null;
       }
       this.drumFrame(f, playing);
-      L[i] = clip(dry + this.drumL + this.tailL); R[i] = clip(dry + this.drumR + this.tailR);
-      if (wet) wet[i] = send;
+      L[i] = dry + this.drumL + this.tailL; R[i] = dry + this.drumR + this.tailR;
+      if (wet) wet[i] = 0;
     }
+    const pulse = this.pulse, pos = (this.base ? mod(f0 - this.gridOrigin, this.base) : f0 - this.gridOrigin) / pulse;
+    for (const t of this.tracks) {
+      t.fx.run(t.l, t.r, n, pulse, pos);
+      for (let i = 0; i < n; i++) {
+        t.volNow += (t.vol - t.volNow) * 0.002;
+        t.revNow = t.rev ? Math.min(1, t.revNow + FLIP) : Math.max(0, t.revNow - FLIP);
+        const l = t.l[i] * t.volNow, r = t.r[i] * t.volNow;
+        L[i] += l; R[i] += r;
+        if (wet) wet[i] += (l + r) / 2 * t.revNow;
+      }
+    }
+    for (let i = 0; i < n; i++) { out[0][i] = clip(L[i]); if (out[1]) out[1][i] = clip(R[i]); }
     if (c && f0 >= c.start + c.data.length) { this.cal = null; this.port.postMessage({ type: 'calibrated', data: c.data, beat: c.beat }); }
 
     if (f0 >= this.meterAt) { this.port.postMessage({ type: 'level', peak: this.peak }); this.peak = 0; this.meterAt = f0 + 2048; }
@@ -534,7 +681,7 @@ class Looper extends AudioWorkletProcessor {
       undo: rec ? { i: this.tracks.indexOf(rec), kind: 'recording' } : last ? { i: this.tracks.indexOf(last.t), kind: last.kind } : null, // what undo would undo
       base, origin, gridOrigin, mode, grid, calibrating: !!this.cal, drumming: !!this.drum && this.drumming,
       tracks: this.tracks.map((t) => ({
-        state: t.state, dub: !!this.dub(t) || t.want, len: t.len, origin: t.origin, pend: t.pend && { ...t.pend },
+        state: t.state, making: !!t.job, dub: !!this.dub(t) || t.want, len: t.len, origin: t.origin, pend: t.pend && { ...t.pend },
         rec: t.rec && { start: t.rec.start, len: t.rec.len },
       })),
     };

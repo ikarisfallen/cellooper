@@ -1,8 +1,8 @@
 // Keeps a copy of the app so it opens and runs without a connection once installed.
 // Files come from the network first (so an update shows on the next launch) and from the stored copy when it does not answer.
 // Raise CACHE when a file is added to or removed from the list.
-const CACHE = 'cellooper-v2';
-const ASSETS = ['./index.html', './styles.css', './app.js', './engine.js', './listen.js', './usb.js', './samples.js', './manifest.webmanifest', './icon-192.png', './icon-512.png', './apple-touch-icon.png',
+const CACHE = 'cellooper-v3';
+const ASSETS = ['./index.html', './styles.css', './app.js', './engine.js', './sounds.js', './listen.js', './usb.js', './samples.js', './manifest.webmanifest', './icon-192.png', './icon-512.png', './apple-touch-icon.png',
   './drums/ballad-4-4-60bpm.mp3', './drums/ballad-4-4-80bpm.mp3', './drums/medium-4-4-100bpm.mp3', './drums/medium-4-4-120bpm.mp3', './drums/medium-4-4-140bpm.mp3', './drums/up-4-4-180bpm.mp3'];
 const keyOf = (url) => { const u = new URL(url); u.search = ''; u.hash = ''; if (u.pathname.endsWith('/')) u.pathname += 'index.html'; return u.href; };
 

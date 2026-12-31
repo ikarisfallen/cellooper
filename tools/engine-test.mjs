@@ -15,7 +15,7 @@ export const { OctaveUp, SEAM, OCT_DELAY } = new Function(src + '\nreturn { Octa
 class Rig {
   constructor(set = {}) {
     globalThis.currentFrame = 0;
-    this.l = new Looper(); this.out = []; this.notes = [];
+    this.l = new Looper(); this.out = []; this.right = []; this.notes = [];
     this.send({ do: 'set', latency: LAT / SR, ...set });
   }
   send(m) { this.l.port.onmessage({ data: m }); }
@@ -26,10 +26,10 @@ class Rig {
   play(f, v = 0.5) { this.notes.push([Math.round(f) + LAT, v]); }
   to(frame) {
     while (this.now < frame) {
-      const x = new Float32Array(128), a = [new Float32Array(128)], b = [new Float32Array(128)];
+      const x = new Float32Array(128), a = [new Float32Array(128), new Float32Array(128)], b = [new Float32Array(128)];
       for (const [f, v] of this.notes) if (f >= this.now && f < this.now + 128) x[f - this.now] = v;
       this.l.process([[x]], [a, b]);
-      this.out.push(a[0]);
+      this.out.push(a[0]); this.right.push(a[1]);
       globalThis.currentFrame += 128;
     }
   }
@@ -263,6 +263,74 @@ test('octave: attacks line up with the dry sound', () => {
 test('speed: the octave keeps far ahead of real time', () => {
   const x = Float32Array.from({ length: 4 * SR }, () => Math.random() - 0.5); octave(x); const t = performance.now(); octave(x); const share = (performance.now() - t) / 4000;
   console.log('   ' + (100 * share).toFixed(1) + '% of one core on this computer'); assert.ok(share < 0.2);
+});
+
+// A two second loop at 120, holding whatever `fill` says, and a way to look at one round of it.
+const loaded = (fill) => {
+  const r = new Rig({ grid: { on: true, bpm: 120, beats: 4 }, click: 'silent' }); r.to(4800); r.press(0);
+  const s = r.t[0].rec.start; r.to(s + 95000); r.press(0); r.to(s + 2 * 96000); assert.equal(r.t[0].len, 96000);
+  for (let i = 0; i < 96000; i++) r.t[0].buf[i] = fill(i / SR);
+  r.round = (side = 'out') => { r.to(Math.ceil((r.now - s) / 96000) * 96000 + s); const a = r.now; r.to(a + 96000 + 128); return Float32Array.from({ length: 96000 }, (_, i) => r[side][(a + i) >> 7][(a + i) & 127]); };
+  return r;
+};
+const strength = (x, f, a = 0, b = x.length) => { let c = 0, d = 0; for (let i = a; i < b; i++) { c += x[i] * Math.cos(2 * Math.PI * f * i / SR); d += x[i] * Math.sin(2 * Math.PI * f * i / SR); } return 2 * Math.hypot(c, d) / (b - a); };
+const loudness = (x, a = 0, b = x.length) => { let s = 0; for (let i = a; i < b; i++) s += x[i] * x[i]; return Math.sqrt(s / (b - a)); };
+const jump = (x) => { let m = 0; for (let i = 1; i < x.length; i++) m = Math.max(m, Math.abs(x[i] - x[i - 1])); return m; };
+const held = (t) => { let s = 0; for (let h = 1; h < 12; h++) s += 0.12 / h * Math.sin(2 * Math.PI * 100 * h * t); return s; };
+const plucked = (t) => { const u = t % 0.5; return 0.5 * Math.min(1, u * 1000) * Math.exp(-6 * u) * held(t) / 0.2; };
+const fx = (r, set) => r.send({ do: 'set', track: 0, fx: set });
+
+test('effects: the filter darkens, drive adds overtones, chorus widens; off again gives back the loop exactly', () => {
+  const r = loaded(held), dry = r.round();
+  fx(r, { filter: { on: true, amt: 0.2 } }); r.round(); const f = r.round();
+  console.log('   filter: 100 Hz x' + (strength(f, 100) / strength(dry, 100)).toFixed(2) + ', 1100 Hz x' + (strength(f, 1100) / strength(dry, 1100)).toFixed(3));
+  assert.ok(strength(f, 100) > 0.7 * strength(dry, 100) && strength(f, 1100) < 0.15 * strength(dry, 1100));
+  const s = loaded((t) => 0.3 * Math.sin(2 * Math.PI * 100 * t)); fx(s, { drive: { on: true, amt: 0.6 } }); s.round(); const d = s.round();
+  console.log('   drive: third harmonic ' + (strength(d, 300) / strength(d, 100)).toFixed(2) + ', level x' + (loudness(d) / 0.212).toFixed(2)); assert.ok(strength(d, 300) > 0.1 * strength(d, 100)); near(loudness(d) / 0.212, 1, 0.6, 'level');
+  fx(r, { filter: { on: false, amt: 0.2 }, chorus: { on: true, amt: 0.5 } }); r.round(); const a = r.round(), b = r.round('right');
+  assert.ok(Math.abs(loudness(a) / loudness(dry) - 1) < 0.5); assert.ok(loudness(a.map((v, i) => v - b[i])) > 0.1 * loudness(a), 'two sides');
+  fx(r, { chorus: { on: false, amt: 0.5 } }); r.round(); const back = r.round(); assert.ok(loudness(back.map((v, i) => v - dry[i])) < 1e-6);
+});
+test('effects: the wah opens on each note and closes after it', () => {
+  const r = loaded(plucked), dry = r.round(); fx(r, { wah: { on: true, amt: 0.8 } }); r.round(); const w = r.round();
+  const bright = (x, a, b) => strength(x, 900, a, b) / strength(x, 200, a, b), gain = (a, b) => bright(w, a, b) / bright(dry, a, b), early = gain(1440, 5280), late = gain(17280, 23040);
+  console.log(`   900 Hz against 200 Hz, compared with the loop: x${early.toFixed(2)} on the note, x${late.toFixed(2)} at its end; level x${(loudness(w) / loudness(dry)).toFixed(2)}`); assert.ok(early > 2.5 * late);
+});
+test('effects: the tremolo pulses twice a beat, the echo comes three quarters of a beat later and dies away', () => {
+  const r = loaded(held), at = (x, i) => loudness(x, i, i + 480); fx(r, { tremolo: { on: true, amt: 0.8 } }); r.round(); const t = r.round();
+  for (let k = 0; k < 7; k++) assert.ok(at(t, k * 12000 + 5760) < 0.4 * at(t, k * 12000 + 12000 - 240), 'pulse ' + k);
+  const e = loaded((t) => (t < 0.02 ? Math.sin(2 * Math.PI * 500 * t) * 0.4 : 0)); fx(e, { echo: { on: true, amt: 0.5 } }); e.round(); const x = e.round(), first = at(x, 0);
+  console.log('   repeats:', [1, 2, 3, 4].map((k) => (at(x, k * 18000) / first).toFixed(2)).join(' ')); for (let k = 1; k < 4; k++) assert.ok(at(x, k * 18000) > 1.5 * at(x, (k + 1) * 18000)); assert.ok(at(x, 9000) < 0.001);
+  e.send({ do: 'stopAll' }); e.sec(14); const n = e.out.length; assert.ok(loudness(e.out[n - 1]) < 1e-6);
+});
+test('effects: switching any of them makes no click', () => {
+  const r = loaded((t) => 0.3 * Math.sin(2 * Math.PI * 100 * t));
+  for (const k of ['filter', 'drive', 'chorus', 'tremolo', 'echo', 'wah']) {
+    const steps = []; for (const on of [true, false]) { r.sec(0.1); const a = r.now >> 7; fx(r, { [k]: { on, amt: 0.6 } }); r.sec(0.2); steps.push(jump(Float32Array.from(r.out.slice(a - 2).flatMap((b) => [...b])))); }
+    console.log('   ' + k + ': largest step ' + steps.map((v) => v.toFixed(4)).join(', ')); assert.ok(Math.max(...steps) < 0.03, k); r.sec(8);
+  }
+});
+test('sound: a pad is asked for, comes in without a gap, and is made again after an overdub, an undo and an octave', () => {
+  const r = loaded(held), dry = r.round(), asked = () => r.l.port.sent.filter((m) => m.type === 'make'), last = () => asked()[asked().length - 1];
+  const answer = (v) => { const m = last(); r.send({ do: 'made', i: m.i, id: m.id, l: new Float32Array(m.data.length).fill(v), r: new Float32Array(m.data.length).fill(-v) }); };
+  r.send({ do: 'set', track: 0, sound: 'pad' }); r.sec(0.1);
+  assert.equal(asked().length, 1); assert.equal(last().sound, 'pad'); assert.deepEqual(last().data, r.t[0].buf.slice(0, 96000)); assert.ok(r.l.state().tracks[0].making);
+  assert.ok(loudness(r.round().map((v, i) => v - dry[i])) < 1e-6, 'the loop plays on while it is made');
+  answer(0.2); r.round(); near(r.round()[500], 0.2, 1e-6, 'left'); near(r.round('right')[500], -0.2, 1e-6, 'right'); assert.ok(!r.l.state().tracks[0].making); assert.equal(asked().length, 1);
+  r.send({ do: 'overdub', i: 0, at: r.now - OUT }); r.play(r.now + 9600); r.sec(1.5); const during = asked().length; assert.ok(during > 1, 'made again during the overdub'); answer(0.1);
+  r.send({ do: 'overdub', i: 0, at: r.now - OUT }); r.sec(1); for (let k = 0; k < 3; k++) { answer(0.1); r.sec(0.2); }
+  assert.deepEqual(last().data, r.t[0].buf.slice(0, 96000), 'the last one made has the layer'); near(r.round()[500], 0.1, 1e-6, 'new one');
+  let n = asked().length; r.send({ do: 'undo' }); r.sec(0.3); assert.equal(asked().length, n + 1); answer(0.15); r.sec(0.1);
+  n = asked().length; r.send({ do: 'set', track: 0, oct: true }); r.sec(0.1); assert.equal(asked().length, n + 1); assert.deepEqual(last().data, r.t[0].octBuf.slice(0, 96000)); near(r.out[r.out.length - 1][0], 0.15, 1e-6, 'the old one until then'); answer(0.12); r.sec(0.1);
+  r.send({ do: 'set', track: 0, oct: false, sound: 'natural' }); r.round(); assert.ok(loudness(r.round().map((v, i) => v - dry[i])) < 1e-4, 'natural again');
+  r.send({ do: 'set', track: 0, sound: 'synth' }); r.sec(0.1); const late = last(); r.send({ do: 'clear', i: 0 }); r.send({ do: 'made', i: 0, id: late.id, l: new Float32Array(96000).fill(1), r: new Float32Array(96000).fill(1) }); r.sec(1); assert.equal(r.t[0].state, 'empty'); assert.ok(loudness(r.out[r.out.length - 1]) < 1e-3);
+});
+test('speed: both tracks with every effect keep far ahead of real time', () => {
+  const r = loaded(plucked), all = Object.fromEntries(['filter', 'drive', 'chorus', 'tremolo', 'echo', 'wah'].map((k) => [k, { on: true, amt: 0.6 }]));
+  Object.assign(r.t[1], { state: 'playing', len: 96000, origin: r.t[0].origin }); r.t[1].buf.set(r.t[0].buf.subarray(0, 96000));
+  let t = performance.now(); r.sec(4); const plain = (performance.now() - t) / 4000;
+  for (const i of [0, 1]) r.send({ do: 'set', track: i, fx: all }); r.sec(2); t = performance.now(); r.sec(8); const share = (performance.now() - t) / 8000;
+  console.log(`   ${(100 * plain).toFixed(1)}% of one core on this computer without, ${(100 * share).toFixed(1)}% with all`); assert.ok(share < 0.2);
 });
 
 let bad = 0;
