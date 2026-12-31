@@ -180,7 +180,14 @@ class Effects {
 /* ---------------- the looper ---------------- */
 
 const mod = (a, n) => ((a % n) + n) % n;
-const clip = (x) => (x > 0.8 ? 0.8 + 0.2 * Math.tanh((x - 0.8) / 0.2) : x < -0.8 ? -0.8 + 0.2 * Math.tanh((x + 0.8) / 0.2) : x);
+// How much to turn a new loop up. The Mustang can send a bass 30 dB below full: its louder moments (loud: the level of
+// each tenth of a second) are brought to LOUD, as far as its peak allows. Never down, and what is next to silence stays that.
+const PART = Math.round(0.1 * sampleRate), LOUD = 0.12, TOP = 0.9, MOST = 40;
+function lift(loud, peak) {
+  if (peak < 0.002 || !loud.length) return 1;
+  const l = loud.slice().sort((a, b) => a - b)[Math.floor(0.9 * (loud.length - 1))];
+  return Math.max(1, Math.min(MOST, LOUD / (l + 1e-9), TOP / peak));
+}
 
 function tick(freq, peak) { // the click of the other apps: a square wave, 45 ms
   const n = Math.round(0.05 * sampleRate), out = new Float32Array(n);
@@ -202,13 +209,14 @@ class Looper extends AudioWorkletProcessor {
       state: 'empty', len: 0, origin: 0, pend: null, rec: null,
       buf: new Float32Array(max), octBuf: new Float32Array(max),
       want: false, // overdub as soon as it plays
+      lift: 1, liftNow: 1, peak: 0, // lift: what brings the loop to a good level (see lift()), if `auto` is on; peak: of the recording
       gain: 0, vol: 1, volNow: 1, oct: false, octNow: 0, rev: false, revNow: 0,
       // sound: natural, or what sounds.js makes of the loop: pad or synth. alt: the last one made { l, r, sound, key };
       // old: the one before, fading out (swap); job: one being made; edits: counts the changes to the loop.
       sound: 'natural', alt: null, altNow: 0, old: null, swap: 0, job: null, edits: 0, again: 0, took: 0,
       fx: new Effects(), l: new Float32Array(1024), r: new Float32Array(1024),
     }));
-    this.jobs = 0;
+    this.jobs = 0; this.auto = false; this.limit = 0;
     this.mixL = new Float32Array(1024); this.mixR = new Float32Array(1024);
     this.octaves = [0, 1, 2].map(() => new OctaveUp()); // lent to a recording or an overdub until its last sound is in
     this.past = [];       // what was recorded, oldest first, for undo: { t, kind: 'loop' } or { t, kind: 'dub', and what it added }
@@ -284,6 +292,7 @@ class Looper extends AudioWorkletProcessor {
     if (m.clickVol !== undefined) this.clickVol = m.clickVol;
     if (m.latency !== undefined) this.latency = Math.round(m.latency * sampleRate);
     if (m.hear) this.hear = m.hear;
+    if (m.auto !== undefined) this.auto = m.auto;
     if (m.drumVol !== undefined) this.drumVol = m.drumVol;
     if (m.grid) {
       const g = this.grid, same = g.on === m.grid.on && g.bpm === m.grid.bpm && g.beats === m.grid.beats, free = !this.base && !this.recording;
@@ -400,6 +409,7 @@ class Looper extends AudioWorkletProcessor {
       start, oct, drummed, len: 0, lat: this.latency,
       limit: unit ? Math.round(Math.max(1, Math.floor(max / unit)) * unit) : max,
       got: -SEAM, pre: new Float32Array(SEAM),               // next sample to copy (0 = the start of the loop), and those before it
+      peak: 0, sum: 0, loud: [],                             // how loud it is so far
       octGot: -WARM, octPre: new Float32Array(SEAM),
     };
   }
@@ -477,7 +487,10 @@ class Looper extends AudioWorkletProcessor {
     const stop = Math.min(end - zero, r.len || r.limit);
     for (; r.got < stop; r.got++) {
       const v = ring[mod(zero + r.got, n)];
-      if (r.got < 0) r.pre[r.got + SEAM] = v; else t.buf[r.got] = v;
+      if (r.got < 0) { r.pre[r.got + SEAM] = v; continue; }
+      t.buf[r.got] = v;
+      r.peak = Math.max(r.peak, Math.abs(v)); r.sum += v * v;
+      if ((r.got + 1) % PART === 0) { r.loud.push(Math.sqrt(r.sum / PART)); r.sum = 0; }
     }
     const octStop = Math.min(end - zero, (r.len || r.limit) + OCT_DELAY, r.octGot + 512), k = octStop - r.octGot; // (at most 512 at a time, to never keep the sound waiting)
     if (k > 0) {
@@ -556,6 +569,7 @@ class Looper extends AudioWorkletProcessor {
       if (t.state === 'recording') {
         if (!r.len && f - r.start >= r.limit) { r.len = r.limit; this.dirty = true; }
         if (r.len && f >= r.start + r.len) {
+          t.lift = lift(r.loud, r.peak); t.liftNow = this.auto ? t.lift : 1; t.peak = r.peak;
           t.state = 'playing'; t.len = r.len; t.origin = r.start; this.dirty = true;
           if (!this.base) { this.base = r.len; this.origin = this.gridOrigin = r.start; }
           this.past.push({ t, kind: 'loop' });
@@ -637,7 +651,9 @@ class Looper extends AudioWorkletProcessor {
             r += (o ? a.r[p] + (o.r[p] - a.r[p]) * t.swap : a.r[p]) * w;
           }
         }
-        t.l[i] = l * t.gain; t.r[i] = r * t.gain;
+        t.liftNow += ((this.auto ? t.lift : 1) - t.liftNow) * 0.002;
+        const g = t.gain * t.liftNow;
+        t.l[i] = l * g; t.r[i] = r * g;
       }
       if (c) {
         const k = (f - c.start) / c.beat;
@@ -666,7 +682,12 @@ class Looper extends AudioWorkletProcessor {
         if (wet) wet[i] += (l + r) / 2 * t.revNow;
       }
     }
-    for (let i = 0; i < n; i++) { out[0][i] = clip(L[i]); if (out[1]) out[1][i] = clip(R[i]); }
+    const back = Math.exp(-1 / (0.15 * sampleRate)); // a limiter: what would go over TOP turns everything down, for a moment
+    for (let i = 0; i < n; i++) {
+      this.limit = Math.max(Math.abs(L[i]), Math.abs(R[i]), this.limit * back);
+      const g = this.limit > TOP ? TOP / this.limit : 1;
+      out[0][i] = L[i] * g; if (out[1]) out[1][i] = R[i] * g;
+    }
     if (c && f0 >= c.start + c.data.length) { this.cal = null; this.port.postMessage({ type: 'calibrated', data: c.data, beat: c.beat }); }
 
     if (f0 >= this.meterAt) { this.port.postMessage({ type: 'level', peak: this.peak }); this.peak = 0; this.meterAt = f0 + 2048; }
@@ -681,7 +702,7 @@ class Looper extends AudioWorkletProcessor {
       undo: rec ? { i: this.tracks.indexOf(rec), kind: 'recording' } : last ? { i: this.tracks.indexOf(last.t), kind: last.kind } : null, // what undo would undo
       base, origin, gridOrigin, mode, grid, calibrating: !!this.cal, drumming: !!this.drum && this.drumming,
       tracks: this.tracks.map((t) => ({
-        state: t.state, making: !!t.job, dub: !!this.dub(t) || t.want, len: t.len, origin: t.origin, pend: t.pend && { ...t.pend },
+        state: t.state, making: !!t.job, lift: t.lift, peak: t.peak, dub: !!this.dub(t) || t.want, len: t.len, origin: t.origin, pend: t.pend && { ...t.pend },
         rec: t.rec && { start: t.rec.start, len: t.rec.len },
       })),
     };

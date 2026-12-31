@@ -8,7 +8,7 @@
 
   /* ---------------- settings ---------------- */
 
-  const prefs = Object.assign({ mode: 'blend', sound: 'off', bpm: 100, beats: 4, kit: 100, click: 'first', hear: 'always', clickVol: 100, drumVol: 100, tracks: [{}, {}], device: '', delays: {} },
+  const prefs = Object.assign({ mode: 'blend', sound: 'off', bpm: 100, beats: 4, kit: 100, click: 'first', hear: 'always', clickVol: 100, drumVol: 100, auto: true, tracks: [{}, {}], device: '', delays: {} },
     (() => { try { return JSON.parse(localStorage.getItem('cellooper-prefs')); } catch { return null; } })());
   const save = () => { try { localStorage.setItem('cellooper-prefs', JSON.stringify(prefs)); } catch { /* private window */ } };
   const send = (m, give) => { if (engine) engine.port.postMessage(m, give || []); };
@@ -56,7 +56,7 @@
       engine = new AudioWorkletNode(ctx, 'looper', { numberOfInputs: 1, numberOfOutputs: 2, outputChannelCount: [2, 1], channelCount: 1, channelCountMode: 'explicit' });
       engine.port.onmessage = (e) => {
         const m = e.data;
-        if (m.type === 'state') { S = m; controls(); }
+        if (m.type === 'state') { const was = S; S = m; levels(was); controls(); }
         else if (m.type === 'level') level = Math.max(m.peak, level * 0.8);
         else if (m.type === 'say') toast(m.text);
         else if (m.type === 'calibrated') calibrated(m);
@@ -67,7 +67,7 @@
       cut.type = 'highpass'; cut.frequency.value = 180; verb.buffer = room(ctx); wet.gain.value = 0.5;
       engine.connect(ctx.destination, 0);
       engine.connect(cut, 1); cut.connect(verb); verb.connect(wet); wet.connect(ctx.destination);
-      send({ do: 'set', mode: prefs.mode, grid: gridNow(), click: prefs.click, hear: prefs.hear, clickVol: prefs.clickVol / 100, drumVol: prefs.drumVol / 100 });
+      send({ do: 'set', auto: prefs.auto, mode: prefs.mode, grid: gridNow(), click: prefs.click, hear: prefs.hear, clickVol: prefs.clickVol / 100, drumVol: prefs.drumVol / 100 });
       send(trackNow(0)); send(trackNow(1));
       if (drums()) await loadKit(prefs.kit).catch(noKit);
     })().catch((e) => { starting = null; toast('Sound could not be started: ' + e.message); throw e; });
@@ -87,6 +87,17 @@
       };
     }
     maker.postMessage(m, [m.data.buffer]);
+  }
+
+  // A new loop that came in very quietly has been turned up by the engine, but it is better cured at the Mustang: say so,
+  // once. One that came in too loud cannot be repaired.
+  let told = false;
+  function levels(was) {
+    S.tracks.forEach((t, i) => {
+      if (t.state !== 'playing' || was.tracks[i].state !== 'recording') return;
+      if (t.peak > 0.98) toast('That came in too loud. Turn the volume wheel on the Mustang down a little.');
+      else if (t.peak < 0.06 && !told) { told = true; toast(t.peak < 0.002 ? 'Nothing was heard. Check the cable and the volume on your bass.' : 'Your bass comes in quietly. ' + (prefs.auto ? 'This loop was turned up, but the ' : 'The ') + 'volume wheel on the Mustang makes it stronger.'); }
+    });
   }
 
   // The shared drum loops, and a gain for each that evens them out.
@@ -315,6 +326,9 @@
       text(t.clear, cancel ? 'Cancel' : t.sure ? 'Sure?' : 'Clear');
     });
     drawSound();
+    press01($('auto'), prefs.auto); text($('auto'), prefs.auto ? 'On' : 'Off');
+    const up = S.tracks.map((t, i) => (t.state !== 'empty' && t.lift > 1.12 ? `track ${i + 1} by ${Math.round(20 * Math.log10(t.lift))} dB` : '')).filter(Boolean);
+    text($('auto-text'), 'Brings every loop to a good level, however quietly it came in.' + (prefs.auto && up.length ? ' Turned up now: ' + up.join(', ') + '.' : ''));
   }
 
   const mod = (a, n) => ((a % n) + n) % n;
@@ -418,6 +432,7 @@
   $('settings').addEventListener('close', () => { if (S.calibrating) send({ do: 'endCalibrate' }); });
   [0, 1].forEach((i) => { const v = $('vol' + i); v.value = prefs.tracks[i].vol ?? 100; v.oninput = () => { prefs.tracks[i].vol = +v.value; save(); send(trackNow(i)); }; });
   for (const k of ['clickVol', 'drumVol']) { $(k).value = prefs[k]; $(k).oninput = () => { prefs[k] = +$(k).value; save(); send({ do: 'set', [k]: prefs[k] / 100 }); }; }
+  $('auto').onclick = () => { prefs.auto = !prefs.auto; save(); send({ do: 'set', auto: prefs.auto }); controls(); };
   $('beats').value = prefs.beats;
   $('device').append(new Option('USB if plugged in', ''));
   $('device').onchange = () => { prefs.device = $('device').value; save(); if (!busy()) connect(); };

@@ -333,6 +333,24 @@ test('speed: both tracks with every effect keep far ahead of real time', () => {
   console.log(`   ${(100 * plain).toFixed(1)}% of one core on this computer without, ${(100 * share).toFixed(1)}% with all`); assert.ok(share < 0.2);
 });
 
+// A loop recorded from a real or made-up input, with the levelling on.
+const recorded = (x, set = {}) => {
+  const r = new Rig({ auto: true }); r.send({ do: 'set', track: 0, ...set }); r.to(4800); r.press(0); const s = r.t[0].rec.start, n = x.length;
+  const plain = r.l.process.bind(r.l); r.l.process = (i, o) => { for (let k = 0; k < 128; k++) { const p = r.now + k - s - LAT; i[0][0][k] = p >= 0 && p < n ? x[p] : 0; } return plain(i, o); };
+  r.to(s + n + OUT); r.press(0); r.to(s + 2 * n + OUT); const a = s + r.t[0].len; r.to(a + n); r.heard = Float32Array.from({ length: n - 256 }, (_, i) => r.out[(a + i) >> 7][(a + i) & 127]); return r;
+};
+const riff = (v) => Float32Array.from({ length: 4 * SR }, (_, i) => v * plucked(i / SR));
+test('level: loops come back equally loud however quietly they came in; silence is left alone, and off is off', () => {
+  const rows = []; for (const v of [0.05, 0.2, 0.6]) { const x = riff(v), r = recorded(x); rows.push([v, loudness(x), loudness(r.heard), r.heard.reduce((m, v) => Math.max(m, Math.abs(v)), 0)]); assert.ok(jump(r.heard) < 0.2); }
+  console.log('   in, out, peak:', rows.map((r) => r.slice(1).map((v) => v.toFixed(3)).join(' ')).join(' | ')); for (const r of rows) near(r[2] / rows[2][2], 1, 0.05, 'loudness');
+  assert.equal(recorded(new Float32Array(2 * SR).map((_, i) => 0.001 * Math.sin(i / 50))).t[0].lift, 1);
+  const r = recorded(riff(0.05)), up = loudness(r.heard); r.send({ do: 'set', auto: false }); r.sec(1); const n = r.now >> 7; r.sec(4); assert.ok(loudness(Float32Array.from(r.out.slice(n).flatMap((b) => [...b]))) < 0.1 * up);
+});
+test('level: with everything turned up at once the output stays under full, smoothly', () => {
+  const x = riff(0.6), r = recorded(x, { vol: 2, fx: { drive: { on: true, amt: 1 } } }); r.t[1].buf.set(r.t[0].buf.subarray(0, x.length)); Object.assign(r.t[1], { state: 'playing', len: r.t[0].len, origin: r.t[0].origin, lift: 6, vol: 2 }); r.sec(6);
+  const y = Float32Array.from(r.out.slice(-1500).flatMap((b) => [...b])), top = y.reduce((m, v) => Math.max(m, Math.abs(v)), 0); console.log('   peak ' + top.toFixed(3)); assert.ok(top <= 0.9001 && top > 0.6);
+});
+
 let bad = 0;
 const run = tests.filter(([n]) => n.includes(process.argv[2] || ''));
 for (const [n, f] of run) { try { f(); console.log('ok   ' + n); } catch (e) { bad++; console.log('FAIL ' + n + '\n     ' + e.message.split('\n').slice(0, 12).join('\n     ')); } }

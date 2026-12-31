@@ -22,6 +22,9 @@ A two-track looper for a bass through a Fender Mustang (USB) into a phone. A sta
   auto-wah, drive, chorus, tremolo (twice a beat) and echo (three quarters of a beat). They all combine, also with
   Octave up and Reverb. The pad or synth takes a moment to make; until it is ready the loop plays as it was. The
   recording itself never changes, so Natural always brings it back.
+- **Turn up quiet loops** (Settings, on at first): each loop is brought to a good level when it is recorded, up to 32 dB;
+  its overdubs get the same, so layers keep their balance. The Mustang's Master Volume wheel sets what it sends over USB.
+  A limiter keeps everything together from distorting.
 - **Settings > Calibrate** measures the phone's delay. Do it once per input and output.
 - Keys: 1 / 2 (or a page-turning pedal's back / forward) are the tracks, space is Play/Stop, U is Undo.
 
